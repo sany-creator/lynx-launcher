@@ -1,0 +1,117 @@
+.panel {
+  font-family: "Noto Sans CJK SC";
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background-color: #171918;
+  border: 1px solid #444947;
+  border-radius: 20px;
+  overflow: hidden;
+}
+.search {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 22px;
+  height: 70px;
+  border-bottom: 1px solid #2e3130;
+}
+.lens {
+  width: 17px;
+  height: 17px;
+  border: 2px solid #adb5b2;
+  border-radius: 9px;
+  margin-right: 21px;
+}
+.stem {
+  position: absolute;
+  top: 13px;
+  left: 11px;
+  width: 8px;
+  height: 2px;
+  transform: rotate(45deg);
+  background-color: #adb5b2;
+  border-radius: 1px;
+}
+.query {
+  font-size: 21px;
+  line-height: 30px;
+  color: #eceeed;
+  white-space: nowrap;
+}
+.hint { color: #adb5b2; font-size: 19px; }
+.caret { width: 2px; height: 23px; background-color: #86ead4; margin-right: 3px; }
+.space { flex-grow: 1; }
+.key {
+  border: 1px solid #444947;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 12px;
+  color: #adb5b2;
+}
+.list {
+  display: flex;
+  flex-direction: column;
+  padding: 10px;
+  height: 332px;
+}
+.row {
+  height: 52px;
+  padding: 0 14px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  border-radius: 11px;
+}
+.selected { background-color: #263c36; }
+.icon { width: 30px; height: 30px; margin-right: 14px; }
+.initial {
+  background-color: #373b39;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.name {
+  flex: 1;
+  font-size: 16px;
+  color: #eceeed;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.return {
+  margin: 0 4px 3px 14px;
+  width: 15px;
+  height: 10px;
+  border-right: 2px solid #86ead4;
+  border-bottom: 2px solid #86ead4;
+  border-bottom-right-radius: 4px;
+}
+.arrow {
+  position: absolute;
+  top: 5px;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  border-left: 2px solid #86ead4;
+  border-bottom: 2px solid #86ead4;
+  transform: rotate(45deg);
+}
+.empty {
+  height: 312px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.footer {
+  border-top: 1px solid #2e3130;
+  height: 44px;
+  padding: 0 24px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+.note { color: #adb5b2; font-size: 13px; }
+.error { color: #ffb4a1; font-size: 13px; }
