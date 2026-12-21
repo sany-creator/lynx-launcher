@@ -6,15 +6,15 @@
   height: 100%;
   background-color: #171918;
   border: 1px solid #444947;
-  border-radius: 20px;
+  border-radius: 16px;
   overflow: hidden;
 }
 .search {
   display: flex;
   flex-direction: row;
   align-items: center;
-  padding: 0 22px;
-  height: 70px;
+  padding: 0 16px;
+  height: 54px;
   border-bottom: 1px solid #2e3130;
 }
 .lens {
@@ -22,8 +22,10 @@
   height: 17px;
   border: 2px solid #adb5b2;
   border-radius: 9px;
-  margin-right: 21px;
+  margin-right: 15px;
+  transition: border-color 120ms ease-out;
 }
+.typing { border-color: #86ead4; }
 .stem {
   position: absolute;
   top: 13px;
@@ -33,15 +35,17 @@
   transform: rotate(45deg);
   background-color: #adb5b2;
   border-radius: 1px;
+  transition: background-color 120ms ease-out;
 }
+.typing-stem { background-color: #86ead4; }
 .query {
-  font-size: 21px;
-  line-height: 30px;
+  font-size: 18px;
+  line-height: 26px;
   color: #eceeed;
   white-space: nowrap;
 }
-.hint { color: #adb5b2; font-size: 19px; }
-.caret { width: 2px; height: 23px; background-color: #86ead4; margin-right: 3px; }
+.hint { color: #adb5b2; font-size: 17px; }
+.caret { width: 2px; height: 20px; background-color: #86ead4; margin-right: 3px; }
 .space { flex-grow: 1; }
 .key {
   border: 1px solid #444947;
@@ -53,19 +57,21 @@
 .list {
   display: flex;
   flex-direction: column;
-  padding: 10px;
-  height: 332px;
+  padding: 6px;
+  height: 354px;
 }
 .row {
-  height: 52px;
-  padding: 0 14px;
+  height: 38px;
+  padding: 0 10px;
   display: flex;
   flex-direction: row;
   align-items: center;
-  border-radius: 11px;
+  border-radius: 8px;
+  background-color: #171918;
+  transition: background-color 90ms ease-out;
 }
 .selected { background-color: #263c36; }
-.icon { width: 30px; height: 30px; margin-right: 14px; }
+.icon { width: 24px; height: 24px; margin-right: 10px; }
 .initial {
   background-color: #373b39;
   border-radius: 9px;
@@ -75,7 +81,7 @@
 }
 .name {
   flex: 1;
-  font-size: 16px;
+  font-size: 15px;
   color: #eceeed;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -100,15 +106,15 @@
   transform: rotate(45deg);
 }
 .empty {
-  height: 312px;
+  height: 342px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .footer {
   border-top: 1px solid #2e3130;
-  height: 44px;
-  padding: 0 24px;
+  height: 38px;
+  padding: 0 16px;
   display: flex;
   flex-direction: row;
   align-items: center;
