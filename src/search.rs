@@ -153,6 +153,12 @@ impl Search {
             }
             _ => {
                 if self.edit(event) {
+                    // An edit can join graphemes across either side of the caret.
+                    self.caret = self
+                        .query
+                        .grapheme_indices(true)
+                        .find(|(i, _)| *i >= self.caret)
+                        .map_or(self.query.len(), |(i, _)| i);
                     self.filter(names);
                 }
                 return;
@@ -201,8 +207,7 @@ impl Search {
             Ctrl('k') => self.caret..self.query.len(),
             Ctrl('w') => {
                 let start = left
-                    .trim_end()
-                    .split_word_bound_indices()
+                    .unicode_word_indices()
                     .next_back()
                     .map_or(0, |(i, _)| i);
                 start..self.caret
@@ -227,6 +232,39 @@ impl Search {
 mod tests {
     use super::*;
     use WindowInput::*;
+
+    #[test]
+    fn edits_that_join_graphemes_keep_the_caret_on_a_boundary() {
+        for event in [Text("\u{200d}".into()), Ctrl('y'), Backspace] {
+            let mut s = Search::new(&[]);
+            s.update(Text("\u{200d}".into()), &[]);
+            s.update(Ctrl('u'), &[]);
+            let input = if matches!(event, Backspace) {
+                "🇨x🇳"
+            } else {
+                "👩💻"
+            };
+            s.update(Text(input.into()), &[]);
+            s.update(Ctrl('b'), &[]);
+            s.update(event, &[]);
+            assert_eq!(s.query.graphemes(true).count(), 1);
+            assert_eq!(s.caret, s.query.len());
+            s.update(Backspace, &[]);
+            assert_eq!(s.query, "");
+        }
+    }
+
+    #[test]
+    fn word_cut_includes_trailing_punctuation_and_spaces() {
+        for (input, remaining) in [("foo bar.", "foo "), ("foo bar...  ", "foo "), ("?!", "")] {
+            let mut s = Search::new(&[]);
+            s.update(Text(input.into()), &[]);
+            s.update(Ctrl('w'), &[]);
+            assert_eq!(s.query, remaining);
+            s.update(Ctrl('y'), &[]);
+            assert_eq!(s.query, input);
+        }
+    }
 
     #[test]
     fn edit_in_the_middle_without_splitting_graphemes() {

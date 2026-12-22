@@ -211,7 +211,11 @@ fn panel() -> Element {
                 if !right.is_empty() { p { class: "query", "{right}" } }
                 if empty { p { class: "hint", "搜索应用" } }
                 div { class: "space" }
-                p { class: "key", onclick: move |_| session.escape(search), "Esc" }
+                if state.preedit.is_empty() {
+                    p { class: "key", onclick: move |_| session.escape(search), "Esc" }
+                } else {
+                    p { class: "key disabled", "Esc" }
+                }
             }
             div { class: "list",
                 if count == 0 {

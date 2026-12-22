@@ -42,7 +42,12 @@ fn increment(dir: &Path, id: &str) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(dir.join("launches.lock"))?;
-    lock.lock()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        // A missed count is preferable to delaying dismissal after a launch.
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(err)) => return Err(err),
+    }
     let mut counts = read(dir)?;
     let count = counts.entry(id.to_owned()).or_default();
     *count = count.saturating_add(1);
@@ -50,6 +55,28 @@ fn increment(dir: &Path, id: &str) -> io::Result<()> {
     serde_json::to_writer(&file, &counts)?;
     file.persist(dir.join("launches.json"))?;
     Ok(())
+}
+
+#[test]
+fn busy_history_does_not_delay_dismissal() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let lock = fs::File::create(dir.join("launches.lock")).unwrap();
+    lock.lock().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = send.send(increment(dir, "a.desktop"));
+        });
+        let result = recv.recv_timeout(std::time::Duration::from_secs(1));
+        drop(lock);
+        result
+            .expect("blocked waiting for the history lock")
+            .unwrap();
+    });
+    assert!(read(dir).unwrap().is_empty());
+    increment(dir, "a.desktop").unwrap();
+    assert_eq!(read(dir).unwrap()["a.desktop"], 1);
 }
 
 #[test]

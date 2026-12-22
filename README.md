@@ -7,6 +7,8 @@ Other Linux desktops use a regular window.
 The panel shows nine applications, ordered by successful launches through
 this launcher, then by name. Counts are stored by desktop ID in
 `$XDG_STATE_HOME/lynx-launcher/launches.json` (default `~/.local/state/lynx-launcher/launches.json`).
+If another process holds the history lock, the launcher skips that launch's
+count so it can dismiss immediately.
 
 Search by name, pinyin or initials: `终端`, `zhongduan` and `zd` all match
 终端. Exact, prefix and substring matches precede ordered, non-contiguous
@@ -18,11 +20,14 @@ losing keyboard focus and a successful launch dismiss the panel immediately.
 
 Ctrl+A/E move to the start/end, Ctrl+B/F move by one character and Ctrl+H/D
 delete backward/forward. Ctrl+U/K cut to the start/end and Ctrl+W cuts the
-previous word. Ctrl+Y inserts the last cut from this launcher session.
+previous Unicode word along with trailing punctuation and whitespace. If
+there is no word before the caret, Ctrl+W cuts to the start. Ctrl+Y inserts
+the last cut from this launcher session.
 
 The overlay uses the compositor's XKB layout and Wayland `text-input-v3`
 when available. IME composition appears in mint; only committed text filters
-the list. While composing, the input method handles candidate selection.
+the list. During composition the on-screen Esc button is disabled; the
+input method handles keyboard Escape and candidate selection.
 Clipboard paste is not implemented.
 
 `platform` discovers applications in XDG data directories, resolves icons,
