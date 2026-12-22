@@ -1,3 +1,5 @@
+mod editor;
+mod history;
 mod search;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -8,32 +10,39 @@ use lynx_host::{
 };
 use lynx_launcher_platform::Launcher;
 use lynx_renderer::{Error, Mountable, RendererApi, Status};
-use search::{ROWS, Search};
+use search::{Entry, ROWS, Search};
 use std::sync::{Arc, OnceLock};
 
 struct Session {
     launcher: Launcher,
-    names: Vec<String>,
+    names: Vec<Entry>,
     icons: Vec<OnceLock<Option<String>>>,
     input: async_channel::Receiver<WindowInput>,
     window: Arc<OnceLock<WindowHandle>>,
+    launched: Arc<OnceLock<String>>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (sender, input) = async_channel::unbounded();
     let handle = Arc::new(OnceLock::new());
     let window = handle.clone();
+    let launched = Arc::new(OnceLock::<String>::new());
+    let history_id = launched.clone();
     // Start discovery before winit/EGL. Join only once the native view can
     // mount its page, so the first visible frame already contains results.
     let discovery = std::thread::Builder::new()
         .name("app-discovery".into())
         .spawn(move || {
             let launcher = Launcher::discover()?;
+            let counts = history::load().unwrap_or_else(|err| {
+                eprintln!("Cannot read launch counts: {err}");
+                Default::default()
+            });
             let session = Arc::new(Session {
                 names: launcher
                     .applications()
                     .iter()
-                    .map(|app| app.name().to_lowercase())
+                    .map(|app| Entry::new(app.name(), counts.get(app.id()).copied().unwrap_or(0)))
                     .collect(),
                 icons: (0..launcher.applications().len())
                     .map(|_| OnceLock::new())
@@ -41,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 launcher,
                 input,
                 window,
+                launched,
             });
             for &index in Search::new(&session.names).matches.iter().take(ROWS) {
                 session.icon(index);
@@ -52,8 +62,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let overlay = caps.contains(HostCapabilities::OVERLAY);
         let transparent = overlay || caps.contains(HostCapabilities::TRANSPARENT);
         let mut config = WindowConfig::default()
+            .with_on_close(move || {
+                if let Some(id) = history_id.get()
+                    && let Err(err) = history::record(id)
+                {
+                    eprintln!("Cannot save launch counts: {err}");
+                }
+            })
             .with_title("Lynx Launcher")
-            .with_size(560.0, 448.0)
+            .with_size(500.0, 448.0)
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(transparent)
@@ -63,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 anchor: OverlayAnchor::new(ScreenAnchor::Center, 0.0, 0.0),
             });
         }
-        config.ime_cursor_area = Some((62, 23, 2, 26));
+        config.ime_cursor_area = Some((50, 15, 2, 24));
         config.on_input = Some(Arc::new(move |event| {
             let _ = sender.try_send(event);
         }));
@@ -90,6 +107,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Session {
+    fn escape(&self, mut search: Signal<Search>) {
+        if search.write().escape(&self.names) {
+            self.close();
+        }
+    }
+
     fn close(&self) {
         self.input.close();
         if let Some(window) = self.window.get() {
@@ -103,7 +126,10 @@ impl Session {
         }
         let app = &self.launcher.applications()[index];
         match self.launcher.launch(app.id()) {
-            Ok(()) => self.close(),
+            Ok(()) => {
+                let _ = self.launched.set(app.id().to_owned());
+                self.close();
+            }
             Err(err) => {
                 eprintln!("{}: {err}", app.name());
                 search.write().failed = true;
@@ -158,12 +184,9 @@ fn panel() -> Element {
         async move {
             while let Ok(input) = session.input.recv().await {
                 match input {
-                    WindowInput::Enter | WindowInput::Escape
-                        if !search.peek().preedit.is_empty() =>
-                    {
-                        continue;
-                    }
-                    WindowInput::FocusLost | WindowInput::Escape => {
+                    WindowInput::Enter if search.peek().editor.composing() => continue,
+                    WindowInput::Escape => session.escape(search),
+                    WindowInput::FocusLost | WindowInput::Ctrl('g') => {
                         session.close();
                         break;
                     }
@@ -184,26 +207,30 @@ fn panel() -> Element {
     let state = search.read();
     let count = state.matches.len();
     let current = state.cursor + 1;
-    let preedit = visible_tail(&state.preedit, 18);
-    let tail = visible_tail(
-        &state.query,
-        18usize.saturating_sub(preedit.chars().count()),
-    );
+    let (left, preedit, right) = state.editor.visible_input(18);
+    let empty = state.editor.text().is_empty() && !state.editor.composing();
     rsx! {
         div { class: "panel",
             div { class: "search",
-                div { class: "lens", div { class: "stem" } }
-                if !tail.is_empty() { p { class: "query", "{tail}" } }
+                div { class: if empty { "lens" } else { "lens typing" },
+                    div { class: if empty { "stem" } else { "stem typing-stem" } }
+                }
+                if !left.is_empty() { p { class: "query", "{left}" } }
                 if !preedit.is_empty() { p { class: "query", color: "#86ead4", "{preedit}" } }
                 div { class: "caret" }
-                if tail.is_empty() && preedit.is_empty() { p { class: "hint", "搜索应用" } }
+                if !right.is_empty() { p { class: "query", "{right}" } }
+                if empty { p { class: "hint", "搜索应用" } }
                 div { class: "space" }
-                p { class: "key", onclick: move |_| session.close(), "Esc" }
+                if !state.editor.composing() {
+                    p { class: "key", onclick: move |_| session.escape(search), "Esc" }
+                } else {
+                    p { class: "key disabled", "Esc" }
+                }
             }
             div { class: "list",
                 if count == 0 {
                     div { class: "empty",
-                        p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+                        p { class: "note", if state.editor.text().trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
                     }
                 }
                 for &index in state.matches.iter().skip(state.first).take(ROWS) {
@@ -220,13 +247,6 @@ fn panel() -> Element {
                 if count > 0 { p { class: "note", "↑ ↓  选择      回车  打开" } }
             }
         }
-    }
-}
-
-fn visible_tail(text: &str, limit: usize) -> &str {
-    match text.char_indices().rev().nth(limit) {
-        Some((i, c)) => &text[i + c.len_utf8()..],
-        None => text,
     }
 }
 
