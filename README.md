@@ -23,25 +23,19 @@ results at mount time so the list is present in the first frame.
 
 ## Development
 
-The current source dependencies require a sibling `../lynx-rust-launcher-input`
-checkout with `lynx-host`'s Linux `WindowConfig::on_input` API (branch
-`feat/launcher-input`). Use the Rust toolchain pinned in `rust-toolchain.toml`,
-libxkbcommon development files and Noto Sans CJK SC. To build the SDK and
-CSS compiler with Fontconfig on Linux x86-64, install the framework's Linux
-build prerequisites including Fontconfig and libepoxy development files:
+Use the Rust toolchain pinned in `rust-toolchain.toml`. Cargo fetches LynxRust
+0.3.0 from crates.io. On Linux x86-64, `lynx-host` downloads and verifies the
+matching prebuilt LynxEngine SDK on the first build.
+
+Install the libxkbcommon development package (`libxkbcommon-dev` on Debian
+and Ubuntu), the Fontconfig and libepoxy runtime libraries, and Noto Sans CJK SC.
+
+Fetch the matching CSS compiler once on Linux x86-64 (requires `curl`,
+`sha256sum` and `tar`), or set `LYNX_CSSC` to the absolute path of an
+existing `lynx-cssc` executable. Then build, run and test:
 
 ```sh
-../lynx-rust-launcher-input/scripts/build-lynx-sdk.sh --platform linux
-ln -s ../lynx-rust-launcher-input/.deps .deps
-```
-
-For the existing prebuilt SDK, substitute `scripts/fetch-lynx-sdk.sh
---platform linux --tag lynx-sdk-fb3beae2-f0f2b332` in the framework checkout.
-That SDK scans `/usr/share/fonts` on startup and needs the CJK font there.
-
-Build, run and test:
-
-```sh
+./scripts/fetch-cssc.sh
 cargo run --locked
 LYNX_LINUX_RENDERER=software cargo run --release --locked
 ./scripts/test.sh
