@@ -7,8 +7,9 @@ Other Linux desktops use a regular window.
 The panel shows nine applications, ordered by successful launches through
 this launcher, then by name. Counts are stored by desktop ID in
 `$XDG_STATE_HOME/lynx-launcher/launches.json` (default `~/.local/state/lynx-launcher/launches.json`).
-If another process holds the history lock, the launcher skips that launch's
-count so it can dismiss immediately.
+After the window closes, a worker updates the counts under a file lock.
+The launcher waits up to 250 ms before exiting. A timeout is reported on
+stderr and the last launch may go uncounted.
 
 Search by name, pinyin or initials: `终端`, `zhongduan` and `zd` all match
 终端. Exact, prefix and substring matches precede ordered, non-contiguous

@@ -1,3 +1,4 @@
+mod editor;
 mod history;
 mod search;
 
@@ -18,12 +19,15 @@ struct Session {
     icons: Vec<OnceLock<Option<String>>>,
     input: async_channel::Receiver<WindowInput>,
     window: Arc<OnceLock<WindowHandle>>,
+    launched: Arc<OnceLock<String>>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (sender, input) = async_channel::unbounded();
     let handle = Arc::new(OnceLock::new());
     let window = handle.clone();
+    let launched = Arc::new(OnceLock::<String>::new());
+    let history_id = launched.clone();
     // Start discovery before winit/EGL. Join only once the native view can
     // mount its page, so the first visible frame already contains results.
     let discovery = std::thread::Builder::new()
@@ -46,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 launcher,
                 input,
                 window,
+                launched,
             });
             for &index in Search::new(&session.names).matches.iter().take(ROWS) {
                 session.icon(index);
@@ -57,6 +62,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let overlay = caps.contains(HostCapabilities::OVERLAY);
         let transparent = overlay || caps.contains(HostCapabilities::TRANSPARENT);
         let mut config = WindowConfig::default()
+            .with_on_close(move || {
+                if let Some(id) = history_id.get()
+                    && let Err(err) = history::record(id)
+                {
+                    eprintln!("Cannot save launch counts: {err}");
+                }
+            })
             .with_title("Lynx Launcher")
             .with_size(500.0, 448.0)
             .with_resizable(false)
@@ -115,9 +127,7 @@ impl Session {
         let app = &self.launcher.applications()[index];
         match self.launcher.launch(app.id()) {
             Ok(()) => {
-                if let Err(err) = history::record(app.id()) {
-                    eprintln!("Cannot save launch counts: {err}");
-                }
+                let _ = self.launched.set(app.id().to_owned());
                 self.close();
             }
             Err(err) => {
@@ -174,7 +184,7 @@ fn panel() -> Element {
         async move {
             while let Ok(input) = session.input.recv().await {
                 match input {
-                    WindowInput::Enter if !search.peek().preedit.is_empty() => continue,
+                    WindowInput::Enter if search.peek().editor.composing() => continue,
                     WindowInput::Escape => session.escape(search),
                     WindowInput::FocusLost | WindowInput::Ctrl('g') => {
                         session.close();
@@ -197,8 +207,8 @@ fn panel() -> Element {
     let state = search.read();
     let count = state.matches.len();
     let current = state.cursor + 1;
-    let (left, preedit, right) = state.visible_input(18);
-    let empty = state.query.is_empty() && state.preedit.is_empty();
+    let (left, preedit, right) = state.editor.visible_input(18);
+    let empty = state.editor.text().is_empty() && !state.editor.composing();
     rsx! {
         div { class: "panel",
             div { class: "search",
@@ -211,7 +221,7 @@ fn panel() -> Element {
                 if !right.is_empty() { p { class: "query", "{right}" } }
                 if empty { p { class: "hint", "搜索应用" } }
                 div { class: "space" }
-                if state.preedit.is_empty() {
+                if !state.editor.composing() {
                     p { class: "key", onclick: move |_| session.escape(search), "Esc" }
                 } else {
                     p { class: "key disabled", "Esc" }
@@ -220,7 +230,7 @@ fn panel() -> Element {
             div { class: "list",
                 if count == 0 {
                     div { class: "empty",
-                        p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+                        p { class: "note", if state.editor.text().trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
                     }
                 }
                 for &index in state.matches.iter().skip(state.first).take(ROWS) {

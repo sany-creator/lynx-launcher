@@ -2,6 +2,8 @@ use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
 };
 
 type Counts = BTreeMap<String, u64>;
@@ -33,7 +35,25 @@ pub fn load() -> io::Result<Counts> {
 }
 
 pub fn record(id: &str) -> io::Result<()> {
-    increment(&directory()?, id)
+    save_on_close(directory()?, id.to_owned())
+}
+
+// Lynx calls on_close after destroying the surface, then exits the process.
+// Give the writer time to finish without letting a stuck lock prevent exit.
+fn save_on_close(dir: PathBuf, id: String) -> io::Result<()> {
+    let (send, recv) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("launch-history".into())
+        .spawn(move || {
+            let _ = send.send(increment(&dir, &id));
+        })?;
+    recv.recv_timeout(Duration::from_millis(250))
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "history write exceeded 250 ms")
+            }
+            mpsc::RecvTimeoutError::Disconnected => io::Error::other("history writer stopped"),
+        })?
 }
 
 fn increment(dir: &Path, id: &str) -> io::Result<()> {
@@ -42,12 +62,7 @@ fn increment(dir: &Path, id: &str) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(dir.join("launches.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        // A missed count is preferable to delaying dismissal after a launch.
-        Err(fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(fs::TryLockError::Error(err)) => return Err(err),
-    }
+    lock.lock()?;
     let mut counts = read(dir)?;
     let count = counts.entry(id.to_owned()).or_default();
     *count = count.saturating_add(1);
@@ -58,25 +73,29 @@ fn increment(dir: &Path, id: &str) -> io::Result<()> {
 }
 
 #[test]
-fn busy_history_does_not_delay_dismissal() {
+fn history_recovers_from_short_lock_contention() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let lock = fs::File::create(dir.join("launches.lock")).unwrap();
     lock.lock().unwrap();
-    let (send, recv) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let _ = send.send(increment(dir, "a.desktop"));
-        });
-        let result = recv.recv_timeout(std::time::Duration::from_secs(1));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
         drop(lock);
-        result
-            .expect("blocked waiting for the history lock")
-            .unwrap();
     });
-    assert!(read(dir).unwrap().is_empty());
-    increment(dir, "a.desktop").unwrap();
+    save_on_close(dir.to_owned(), "a.desktop".into()).unwrap();
+    release.join().unwrap();
     assert_eq!(read(dir).unwrap()["a.desktop"], 1);
+}
+
+#[test]
+fn shutdown_wait_is_bounded_even_when_the_lock_is_held() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let lock = fs::File::create(dir.join("launches.lock")).unwrap();
+    lock.lock().unwrap();
+    let err = save_on_close(dir.to_owned(), "a.desktop".into()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(read(dir).unwrap().is_empty());
 }
 
 #[test]

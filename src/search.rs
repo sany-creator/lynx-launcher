@@ -1,7 +1,7 @@
+use crate::editor::Editor;
 use lynx_host::WindowInput;
 use pinyin::ToPinyin;
 use std::cmp::Reverse;
-use unicode_segmentation::UnicodeSegmentation;
 
 pub const ROWS: usize = 9;
 
@@ -61,10 +61,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Search {
-    pub query: String,
-    caret: usize,
-    killed: String,
-    pub preedit: String,
+    pub editor: Editor,
     pub matches: Vec<usize>,
     pub cursor: usize,
     pub first: usize,
@@ -84,7 +81,7 @@ impl Search {
     }
 
     fn filter(&mut self, names: &[Entry]) {
-        let query = self.query.trim().to_lowercase();
+        let query = self.editor.text().trim().to_lowercase();
         let mut ranked: Vec<_> = names
             .iter()
             .enumerate()
@@ -100,48 +97,19 @@ impl Search {
     }
 
     pub fn escape(&mut self, names: &[Entry]) -> bool {
-        if !self.preedit.is_empty() {
-            return false;
-        }
-        if self.query.is_empty() {
+        if !self.editor.composing() && self.editor.text().is_empty() {
             return true;
         }
-        self.query.clear();
-        self.caret = 0;
-        self.failed = false;
-        self.filter(names);
+        self.update(WindowInput::Escape, names);
         false
     }
 
-    pub fn visible_input(&self, limit: usize) -> (&str, &str, &str) {
-        let (left, right) = self.query.split_at(self.caret);
-        let tail = |s: &str, n: usize| {
-            s.grapheme_indices(true)
-                .rev()
-                .nth(n)
-                .map_or(0, |(i, g)| i + g.len())
-        };
-        let composed = &self.preedit[tail(&self.preedit, limit)..];
-        let room = limit - composed.graphemes(true).count();
-        let left_len = left.graphemes(true).take(room).count();
-        let right_len = right.graphemes(true).take(room).count();
-        let after = right_len.min((room / 2).max(room - left_len));
-        let end = right
-            .grapheme_indices(true)
-            .nth(after)
-            .map_or(right.len(), |(i, _)| i);
-        (&left[tail(left, room - after)..], composed, &right[..end])
-    }
-
     pub fn update(&mut self, event: WindowInput, names: &[Entry]) {
-        if let WindowInput::Preedit(text) = event {
-            self.preedit = text;
+        if self.editor.composing()
+            && !matches!(event, WindowInput::Preedit(_) | WindowInput::Text(_))
+        {
             return;
         }
-        if !self.preedit.is_empty() && !matches!(event, WindowInput::Text(_)) {
-            return;
-        }
-        self.failed = false;
         let delta = match event {
             WindowInput::Down | WindowInput::Ctrl('n') => 1,
             WindowInput::Up | WindowInput::Ctrl('p') => -1,
@@ -152,18 +120,14 @@ impl Search {
                 steps
             }
             _ => {
-                if self.edit(event) {
-                    // An edit can join graphemes across either side of the caret.
-                    self.caret = self
-                        .query
-                        .grapheme_indices(true)
-                        .find(|(i, _)| *i >= self.caret)
-                        .map_or(self.query.len(), |(i, _)| i);
+                if self.editor.edit(event) {
+                    self.failed = false;
                     self.filter(names);
                 }
                 return;
             }
         };
+        self.failed = false;
         self.cursor = self
             .cursor
             .saturating_add_signed(delta)
@@ -171,60 +135,6 @@ impl Search {
         self.first = self
             .first
             .clamp(self.cursor.saturating_sub(ROWS - 1), self.cursor);
-    }
-
-    fn edit(&mut self, event: WindowInput) -> bool {
-        use WindowInput::*;
-        let (left, right) = self.query.split_at(self.caret);
-        let prev = || {
-            left.grapheme_indices(true)
-                .next_back()
-                .map_or(0, |(i, _)| i)
-        };
-        let next = || self.caret + right.graphemes(true).next().map_or(0, str::len);
-        let range = match event {
-            Ctrl(key @ ('a' | 'e' | 'b' | 'f')) => {
-                self.caret = match key {
-                    'a' => 0,
-                    'e' => self.query.len(),
-                    'b' => prev(),
-                    _ => next(),
-                };
-                return false;
-            }
-            Text(text) => {
-                self.preedit.clear();
-                self.query.insert_str(self.caret, &text);
-                self.caret += text.len();
-                return !text.is_empty();
-            }
-            Ctrl('y') => {
-                self.query.insert_str(self.caret, &self.killed);
-                self.caret += self.killed.len();
-                return !self.killed.is_empty();
-            }
-            Ctrl('u') => 0..self.caret,
-            Ctrl('k') => self.caret..self.query.len(),
-            Ctrl('w') => {
-                let start = left
-                    .unicode_word_indices()
-                    .next_back()
-                    .map_or(0, |(i, _)| i);
-                start..self.caret
-            }
-            Backspace | Ctrl('h') => prev()..self.caret,
-            Ctrl('d') => self.caret..next(),
-            _ => return false,
-        };
-        if range.is_empty() {
-            return false;
-        }
-        if matches!(event, Ctrl('u' | 'k' | 'w')) {
-            self.killed = self.query[range.clone()].to_owned();
-        }
-        self.caret = range.start;
-        self.query.replace_range(range, "");
-        true
     }
 }
 
@@ -235,22 +145,20 @@ mod tests {
 
     #[test]
     fn edits_that_join_graphemes_keep_the_caret_on_a_boundary() {
-        for event in [Text("\u{200d}".into()), Ctrl('y'), Backspace] {
+        for (input, event, expected) in [
+            ("👩💻", Text("\u{200d}".into()), "👩‍💻"),
+            ("👩💻", Ctrl('y'), "👩‍💻"),
+            ("🇨x🇳", Backspace, "🇨🇳"),
+        ] {
             let mut s = Search::new(&[]);
             s.update(Text("\u{200d}".into()), &[]);
             s.update(Ctrl('u'), &[]);
-            let input = if matches!(event, Backspace) {
-                "🇨x🇳"
-            } else {
-                "👩💻"
-            };
             s.update(Text(input.into()), &[]);
             s.update(Ctrl('b'), &[]);
             s.update(event, &[]);
-            assert_eq!(s.query.graphemes(true).count(), 1);
-            assert_eq!(s.caret, s.query.len());
+            assert_eq!(s.editor.visible_input(1), (expected, "", ""));
             s.update(Backspace, &[]);
-            assert_eq!(s.query, "");
+            assert_eq!(s.editor.text(), "");
         }
     }
 
@@ -260,9 +168,9 @@ mod tests {
             let mut s = Search::new(&[]);
             s.update(Text(input.into()), &[]);
             s.update(Ctrl('w'), &[]);
-            assert_eq!(s.query, remaining);
+            assert_eq!(s.editor.text(), remaining);
             s.update(Ctrl('y'), &[]);
-            assert_eq!(s.query, input);
+            assert_eq!(s.editor.text(), input);
         }
     }
 
@@ -272,18 +180,18 @@ mod tests {
         s.update(Text("终e\u{301}端".into()), &[]);
         s.update(Ctrl('b'), &[]);
         s.update(Ctrl('h'), &[]);
-        assert_eq!(s.visible_input(18), ("终", "", "端"));
+        assert_eq!(s.editor.visible_input(18), ("终", "", "端"));
         s.update(Preedit("wen".into()), &[]);
         s.update(Ctrl('a'), &[]);
-        assert_eq!(s.visible_input(18), ("终", "wen", "端"));
+        assert_eq!(s.editor.visible_input(18), ("终", "wen", "端"));
         s.update(Text("文".into()), &[]);
         s.update(Ctrl('a'), &[]);
         s.update(Ctrl('f'), &[]);
         s.update(Ctrl('d'), &[]);
-        assert_eq!(s.query, "终端");
+        assert_eq!(s.editor.text(), "终端");
         s.update(Ctrl('e'), &[]);
         s.update(Backspace, &[]);
-        assert_eq!(s.query, "终");
+        assert_eq!(s.editor.text(), "终");
     }
 
     #[test]
@@ -292,17 +200,17 @@ mod tests {
         s.update(Text("one two  三".into()), &[]);
         s.update(Ctrl('b'), &[]);
         s.update(Ctrl('w'), &[]);
-        assert_eq!(s.visible_input(18), ("one ", "", "三"));
+        assert_eq!(s.editor.visible_input(18), ("one ", "", "三"));
         s.update(Ctrl('y'), &[]);
-        assert_eq!(s.query, "one two  三");
+        assert_eq!(s.editor.text(), "one two  三");
         s.update(Ctrl('u'), &[]);
-        assert_eq!(s.query, "三");
+        assert_eq!(s.editor.text(), "三");
         s.update(Ctrl('y'), &[]);
         s.update(Ctrl('k'), &[]);
-        assert_eq!(s.query, "one two  ");
+        assert_eq!(s.editor.text(), "one two  ");
         s.update(Ctrl('a'), &[]);
         s.update(Ctrl('y'), &[]);
-        assert_eq!(s.query, "三one two  ");
+        assert_eq!(s.editor.text(), "三one two  ");
     }
 
     #[test]
@@ -312,10 +220,10 @@ mod tests {
         s.update(Text("code".into()), &names);
         s.update(Preedit("zh".into()), &names);
         assert!(!s.escape(&names));
-        assert_eq!(s.query, "code");
+        assert_eq!(s.editor.text(), "code");
         s.update(Preedit(String::new()), &names);
         assert!(!s.escape(&names));
-        assert_eq!(s.visible_input(18), ("", "", ""));
+        assert_eq!(s.editor.visible_input(18), ("", "", ""));
         assert_eq!(s.selected(), Some(0));
         assert!(s.escape(&names));
     }
@@ -324,12 +232,12 @@ mod tests {
     fn long_input_keeps_the_caret_and_composition_visible() {
         let mut s = Search::new(&[]);
         s.update(Text("一二三四五六".into()), &[]);
-        assert_eq!(s.visible_input(4), ("三四五六", "", ""));
+        assert_eq!(s.editor.visible_input(4), ("三四五六", "", ""));
         s.update(Ctrl('a'), &[]);
-        assert_eq!(s.visible_input(4), ("", "", "一二三四"));
+        assert_eq!(s.editor.visible_input(4), ("", "", "一二三四"));
         s.update(Ctrl('f'), &[]);
         s.update(Preedit("zh".into()), &[]);
-        assert_eq!(s.visible_input(4), ("一", "zh", "二"));
+        assert_eq!(s.editor.visible_input(4), ("一", "zh", "二"));
     }
 
     #[test]
@@ -355,10 +263,10 @@ mod tests {
         search.update(Preedit("zhong".into()), &names);
         search.update(Ctrl('n'), &names);
         assert_eq!(search.selected(), Some(0));
-        assert_eq!(search.query, "");
+        assert_eq!(search.editor.text(), "");
         search.update(Text("终".into()), &names);
-        assert_eq!(search.query, "终");
-        assert!(search.preedit.is_empty());
+        assert_eq!(search.editor.text(), "终");
+        assert!(!search.editor.composing());
         assert_eq!(search.selected(), Some(1));
     }
 
