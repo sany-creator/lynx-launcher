@@ -1,4 +1,3 @@
-use crate::editor::Editor;
 use lynx_host::WindowInput;
 use pinyin::ToPinyin;
 use std::cmp::Reverse;
@@ -61,9 +60,11 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Search {
-    pub editor: Editor,
+    pub query: String,
+    pub generation: u64,
+    pub composing: bool,
     pub matches: Vec<usize>,
-    pub cursor: usize,
+    cursor: usize,
     pub first: usize,
     pub failed: bool,
     scroll: f64,
@@ -80,8 +81,20 @@ impl Search {
         self.matches.get(self.cursor).copied()
     }
 
+    pub fn hover(&mut self, index: usize) {
+        if let Some(row) = self.matches[self.first..]
+            .iter()
+            .take(ROWS)
+            .position(|&i| i == index)
+        {
+            self.cursor = self.first + row;
+            self.scroll = 0.0;
+            self.failed = false;
+        }
+    }
+
     fn filter(&mut self, names: &[Entry]) {
-        let query = self.editor.text().trim().to_lowercase();
+        let query = self.query.trim().to_lowercase();
         let mut ranked: Vec<_> = names
             .iter()
             .enumerate()
@@ -97,17 +110,31 @@ impl Search {
     }
 
     pub fn escape(&mut self, names: &[Entry]) -> bool {
-        if !self.editor.composing() && self.editor.text().is_empty() {
+        if self.composing {
+            return false;
+        }
+        if self.query.is_empty() {
             return true;
         }
-        self.update(WindowInput::Escape, names);
+        self.generation += 1;
+        self.set_query(String::new(), names);
         false
     }
 
-    pub fn update(&mut self, event: WindowInput, names: &[Entry]) {
-        if self.editor.composing()
-            && !matches!(event, WindowInput::Preedit(_) | WindowInput::Text(_))
-        {
+    pub fn set_query(&mut self, query: String, names: &[Entry]) {
+        if self.query != query {
+            self.query = query;
+            self.failed = false;
+            self.filter(names);
+        }
+    }
+
+    pub fn update(&mut self, event: WindowInput) {
+        if let WindowInput::Preedit(text) = event {
+            self.composing = !text.is_empty();
+            return;
+        }
+        if self.composing {
             return;
         }
         let delta = match event {
@@ -117,15 +144,20 @@ impl Search {
                 self.scroll += y;
                 let steps = (self.scroll / 10.0).trunc() as isize;
                 self.scroll %= 10.0;
-                steps
-            }
-            _ => {
-                if self.editor.edit(event) {
+                // Scroll the list under the pointer, keeping the same row active.
+                let row = self.cursor - self.first;
+                let first = self
+                    .first
+                    .saturating_add_signed(steps)
+                    .min(self.matches.len().saturating_sub(ROWS));
+                if first != self.first {
+                    self.first = first;
+                    self.cursor = first + row;
                     self.failed = false;
-                    self.filter(names);
                 }
                 return;
             }
+            _ => return,
         };
         self.failed = false;
         self.cursor = self
@@ -144,111 +176,29 @@ mod tests {
     use WindowInput::*;
 
     #[test]
-    fn edits_that_join_graphemes_keep_the_caret_on_a_boundary() {
-        for (input, event, expected) in [
-            ("👩💻", Text("\u{200d}".into()), "👩‍💻"),
-            ("👩💻", Ctrl('y'), "👩‍💻"),
-            ("🇨x🇳", Backspace, "🇨🇳"),
-        ] {
-            let mut s = Search::new(&[]);
-            s.update(Text("\u{200d}".into()), &[]);
-            s.update(Ctrl('u'), &[]);
-            s.update(Text(input.into()), &[]);
-            s.update(Ctrl('b'), &[]);
-            s.update(event, &[]);
-            assert_eq!(s.editor.visible_input(1), (expected, "", ""));
-            s.update(Backspace, &[]);
-            assert_eq!(s.editor.text(), "");
-        }
-    }
-
-    #[test]
-    fn word_cut_includes_trailing_punctuation_and_spaces() {
-        for (input, remaining) in [("foo bar.", "foo "), ("foo bar...  ", "foo "), ("?!", "")] {
-            let mut s = Search::new(&[]);
-            s.update(Text(input.into()), &[]);
-            s.update(Ctrl('w'), &[]);
-            assert_eq!(s.editor.text(), remaining);
-            s.update(Ctrl('y'), &[]);
-            assert_eq!(s.editor.text(), input);
-        }
-    }
-
-    #[test]
-    fn edit_in_the_middle_without_splitting_graphemes() {
-        let mut s = Search::new(&[]);
-        s.update(Text("终e\u{301}端".into()), &[]);
-        s.update(Ctrl('b'), &[]);
-        s.update(Ctrl('h'), &[]);
-        assert_eq!(s.editor.visible_input(18), ("终", "", "端"));
-        s.update(Preedit("wen".into()), &[]);
-        s.update(Ctrl('a'), &[]);
-        assert_eq!(s.editor.visible_input(18), ("终", "wen", "端"));
-        s.update(Text("文".into()), &[]);
-        s.update(Ctrl('a'), &[]);
-        s.update(Ctrl('f'), &[]);
-        s.update(Ctrl('d'), &[]);
-        assert_eq!(s.editor.text(), "终端");
-        s.update(Ctrl('e'), &[]);
-        s.update(Backspace, &[]);
-        assert_eq!(s.editor.text(), "终");
-    }
-
-    #[test]
-    fn cuts_and_yanks_follow_the_caret() {
-        let mut s = Search::new(&[]);
-        s.update(Text("one two  三".into()), &[]);
-        s.update(Ctrl('b'), &[]);
-        s.update(Ctrl('w'), &[]);
-        assert_eq!(s.editor.visible_input(18), ("one ", "", "三"));
-        s.update(Ctrl('y'), &[]);
-        assert_eq!(s.editor.text(), "one two  三");
-        s.update(Ctrl('u'), &[]);
-        assert_eq!(s.editor.text(), "三");
-        s.update(Ctrl('y'), &[]);
-        s.update(Ctrl('k'), &[]);
-        assert_eq!(s.editor.text(), "one two  ");
-        s.update(Ctrl('a'), &[]);
-        s.update(Ctrl('y'), &[]);
-        assert_eq!(s.editor.text(), "三one two  ");
-    }
-
-    #[test]
     fn escape_respects_composition_then_clears_then_closes() {
         let names = [Entry::new("终端", 1), Entry::new("Code", 0)];
         let mut s = Search::new(&names);
-        s.update(Text("code".into()), &names);
-        s.update(Preedit("zh".into()), &names);
+        s.set_query("code".into(), &names);
+        s.update(Preedit("zh".into()));
         assert!(!s.escape(&names));
-        assert_eq!(s.editor.text(), "code");
-        s.update(Preedit(String::new()), &names);
+        assert_eq!(s.query, "code");
+        s.update(Preedit(String::new()));
         assert!(!s.escape(&names));
-        assert_eq!(s.editor.visible_input(18), ("", "", ""));
+        assert_eq!(s.query, "");
         assert_eq!(s.selected(), Some(0));
         assert!(s.escape(&names));
     }
 
     #[test]
-    fn long_input_keeps_the_caret_and_composition_visible() {
-        let mut s = Search::new(&[]);
-        s.update(Text("一二三四五六".into()), &[]);
-        assert_eq!(s.editor.visible_input(4), ("三四五六", "", ""));
-        s.update(Ctrl('a'), &[]);
-        assert_eq!(s.editor.visible_input(4), ("", "", "一二三四"));
-        s.update(Ctrl('f'), &[]);
-        s.update(Preedit("zh".into()), &[]);
-        assert_eq!(s.editor.visible_input(4), ("一", "zh", "二"));
-    }
-
-    #[test]
-    fn prefix_precedes_substring_and_backspace_removes_unicode() {
+    fn prefix_precedes_substring_after_replacing_query() {
         let names = ["a code", "code editor", "终端"].map(|name| Entry::new(name, 0));
         let mut search = Search::new(&names);
-        search.update(Text(" Code ".into()), &names);
+        search.set_query(" Code ".into(), &names);
         assert_eq!(search.matches, [1, 0]);
-        search.update(Text("文".into()), &names);
+        search.set_query("文".into(), &names);
         assert_eq!(search.selected(), None);
-        search.update(Backspace, &names);
+        search.set_query("code".into(), &names);
         assert_eq!(search.selected(), Some(1));
     }
 
@@ -256,34 +206,70 @@ mod tests {
     fn control_navigation_and_ime_composition_do_not_insert_shortcut_letters() {
         let names = ["abc", "终端"].map(|name| Entry::new(name, 0));
         let mut search = Search::new(&names);
-        search.update(Ctrl('n'), &names);
+        search.update(Ctrl('n'));
         assert_eq!(search.selected(), Some(1));
-        search.update(Ctrl('p'), &names);
+        search.update(Ctrl('p'));
         assert_eq!(search.selected(), Some(0));
-        search.update(Preedit("zhong".into()), &names);
-        search.update(Ctrl('n'), &names);
+        search.update(Preedit("zhong".into()));
+        search.update(Ctrl('n'));
         assert_eq!(search.selected(), Some(0));
-        assert_eq!(search.editor.text(), "");
-        search.update(Text("终".into()), &names);
-        assert_eq!(search.editor.text(), "终");
-        assert!(!search.editor.composing());
+        assert_eq!(search.query, "");
+        search.set_query("终".into(), &names);
+        search.update(Preedit(String::new()));
+        assert_eq!(search.query, "终");
+        assert!(!search.composing);
         assert_eq!(search.selected(), Some(1));
+    }
+
+    #[test]
+    fn wheel_scrolls_in_both_directions_under_middle_row() {
+        let names: Vec<_> = (0..12).map(|i| Entry::new(&format!("{i:02}"), 0)).collect();
+        let mut search = Search::new(&names);
+        search.hover(4);
+        search.update(Scroll(10.0));
+        assert_eq!((search.first, search.selected()), (1, Some(5)));
+        search.hover(5);
+        search.update(Scroll(-10.0));
+        assert_eq!((search.first, search.selected()), (0, Some(4)));
+        search.update(Scroll(-100.0));
+        assert_eq!((search.first, search.selected()), (0, Some(4)));
+        search.update(Scroll(100.0));
+        assert_eq!((search.first, search.selected()), (3, Some(7)));
+        search.update(Up);
+        assert_eq!((search.first, search.selected()), (3, Some(6)));
+    }
+
+    #[test]
+    fn hover_selects_a_visible_result_without_scrolling() {
+        let names: Vec<_> = (0..12)
+            .rev()
+            .map(|i| Entry::new(&format!("{i:02}"), 0))
+            .collect();
+        let mut search = Search::new(&names);
+        search.update(Scroll(20.0));
+        assert_eq!(search.first, 2);
+        search.hover(7);
+        assert_eq!((search.selected(), search.first), (Some(7), 2));
+        search.update(Down);
+        assert_eq!(search.selected(), Some(6));
+        search.hover(11);
+        assert_eq!(search.selected(), Some(6));
     }
 
     #[test]
     fn selection_stays_visible_and_resets_on_query_change() {
         let names: Vec<_> = (0..10).map(|i| Entry::new(&i.to_string(), 0)).collect();
         let mut search = Search::new(&names);
-        search.update(Up, &names);
+        search.update(Up);
         assert_eq!(search.cursor, 0);
         for _ in 0..10 {
-            search.update(Down, &names);
+            search.update(Down);
         }
         assert_eq!((search.cursor, search.first), (9, 1));
-        search.update(Scroll(-4.0), &names);
-        search.update(Scroll(-6.0), &names);
+        search.update(Scroll(-4.0));
+        search.update(Scroll(-6.0));
         assert_eq!(search.cursor, 8);
-        search.update(Text("5".into()), &names);
+        search.set_query("5".into(), &names);
         assert_eq!((search.selected(), search.first), (Some(5), 0));
     }
 
@@ -292,11 +278,11 @@ mod tests {
         let names = ["终端模拟器", "Visual Studio Code"].map(|name| Entry::new(name, 0));
         for (query, expected) in [("终模", 0), ("zhongduan", 0), ("ZDMNQ", 0), ("vsc", 1)] {
             let mut search = Search::new(&names);
-            search.update(Text(query.into()), &names);
+            search.set_query(query.into(), &names);
             assert_eq!(search.matches, [expected], "{query}");
         }
         let mut search = Search::new(&names);
-        search.update(Text("模终".into()), &names);
+        search.set_query("模终".into(), &names);
         assert!(search.matches.is_empty());
     }
 
@@ -310,7 +296,7 @@ mod tests {
         ];
         let mut search = Search::new(&names);
         assert_eq!(search.matches, [3, 2, 1, 0]);
-        search.update(Text("code".into()), &names);
+        search.set_query("code".into(), &names);
         assert_eq!(search.matches, [0, 2, 1, 3]);
     }
 }

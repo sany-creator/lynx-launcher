@@ -1,4 +1,4 @@
-mod editor;
+mod editing;
 mod history;
 mod search;
 
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })
             .with_title("Lynx Launcher")
-            .with_size(500.0, 448.0)
+            .with_size(500.0, 410.0)
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(transparent)
@@ -80,9 +80,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 anchor: OverlayAnchor::new(ScreenAnchor::Center, 0.0, 0.0),
             });
         }
-        config.ime_cursor_area = Some((50, 15, 2, 24));
         config.on_input = Some(Arc::new(move |event| {
-            let _ = sender.try_send(event);
+            use WindowInput::*;
+            if matches!(
+                event,
+                Preedit(_) | FocusLost | Enter | Escape | Up | Down | Scroll(_) | Ctrl(_)
+            ) {
+                let _ = sender.try_send(event);
+            }
         }));
         let page = move |api: &RendererApi, id| {
             let session = discovery
@@ -176,15 +181,35 @@ impl Session {
 }
 
 fn panel() -> Element {
+    let mut entered = use_signal(|| false);
     let session = use_context::<Arc<Session>>();
     let mut search = use_signal(|| Search::new(&session.names));
+    let bridge = use_lynx_bridge();
+    let mut selection = use_signal(|| 0..0);
+    let attrs = vec![dioxus_core::Attribute::new(
+        "onselectionchange",
+        dioxus_core::AttributeValue::listener(
+            move |e: Event<dioxus_elements::PlatformEventData>| {
+                if let Some(payload) = e.downcast::<LynxEventData>().and_then(LynxEventData::json)
+                    && let Some(start) = payload["detail"]["start"].as_u64()
+                    && let Some(end) = payload["detail"]["end"].as_u64()
+                {
+                    selection.set(start as usize..end as usize);
+                }
+            },
+        ),
+        None,
+        false,
+    )];
     let listener = session.clone();
     use_future(move || {
         let session = listener.clone();
+        let bridge = bridge.clone();
         async move {
+            let mut killed = String::new();
             while let Ok(input) = session.input.recv().await {
                 match input {
-                    WindowInput::Enter if search.peek().editor.composing() => continue,
+                    WindowInput::Enter if search.peek().composing => continue,
                     WindowInput::Escape => session.escape(search),
                     WindowInput::FocusLost | WindowInput::Ctrl('g') => {
                         session.close();
@@ -199,59 +224,78 @@ fn panel() -> Element {
                             break;
                         }
                     }
-                    event => search.write().update(event, &session.names),
+                    WindowInput::Ctrl(key) if !matches!(key, 'n' | 'p') => {
+                        let state = search.peek();
+                        if !state.composing {
+                            let range = if state.query.is_empty() {
+                                0..0
+                            } else {
+                                selection.peek().clone()
+                            };
+                            editing::apply(&bridge, key, &state.query, range, &mut killed);
+                        }
+                    }
+                    event => search.write().update(event),
                 }
             }
         }
     });
     let state = search.read();
-    let count = state.matches.len();
-    let current = state.cursor + 1;
-    let (left, preedit, right) = state.editor.visible_input(18);
-    let empty = state.editor.text().is_empty() && !state.editor.composing();
+    let empty = state.query.is_empty() && !state.composing;
+    let results = session.clone();
     rsx! {
-        div { class: "panel",
+        div { class: if entered() { "panel entered" } else { "panel" },
+            "ignore-focus": true,
+            onmounted: move |event| async move {
+                // Let Lynx apply the initial transform before switching classes.
+                let _ = event.get_client_rect().await;
+                entered.set(true);
+            },
             div { class: "search",
                 div { class: if empty { "lens" } else { "lens typing" },
                     div { class: if empty { "stem" } else { "stem typing-stem" } }
                 }
-                if !left.is_empty() { p { class: "query", "{left}" } }
-                if !preedit.is_empty() { p { class: "query", color: "#86ead4", "{preedit}" } }
-                div { class: "caret" }
-                if !right.is_empty() { p { class: "query", "{right}" } }
-                if empty { p { class: "hint", "搜索应用" } }
-                div { class: "space" }
-                if !state.editor.composing() {
+                // Clay owns the selection. Remount only when clearing the query.
+                for generation in [state.generation] {
+                    input {
+                        key: "{generation}",
+                        id: "query",
+                        "ignore-focus": false,
+                        class: "query",
+                        "focus": true,
+                        "caret-color": "#86ead4",
+                        "placeholder-color": "#adb5b2",
+                        placeholder: "搜索应用",
+                        oninput: {
+                            let results = results.clone();
+                            move |e: FormEvent| search.write().set_query(e.value(), &results.names)
+                        },
+                        ..attrs.clone()
+                    }
+                }
+                if !state.composing {
                     p { class: "key", onclick: move |_| session.escape(search), "Esc" }
                 } else {
                     p { class: "key disabled", "Esc" }
                 }
             }
             div { class: "list",
-                if count == 0 {
+                if state.matches.is_empty() {
                     div { class: "empty",
-                        p { class: "note", if state.editor.text().trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+                        p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
                     }
                 }
                 for &index in state.matches.iter().skip(state.first).take(ROWS) {
-                    Row { key: "{index}", index, active: state.selected() == Some(index), search }
+                    Row { key: "{index}", index, active: state.selected() == Some(index),
+                        launch_failed: state.failed && state.selected() == Some(index), search }
                 }
-            }
-            div { class: "footer",
-                if state.failed {
-                    p { class: "error", "启动失败，请检查应用是否已安装" }
-                } else if count > 0 {
-                    p { class: "note", "{current} / {count}" }
-                }
-                div { class: "space" }
-                if count > 0 { p { class: "note", "↑ ↓  选择      回车  打开" } }
             }
         }
     }
 }
 
 #[component]
-fn Row(index: usize, active: bool, search: Signal<Search>) -> Element {
+fn Row(index: usize, active: bool, launch_failed: bool, mut search: Signal<Search>) -> Element {
     let session = use_context::<Arc<Session>>();
     let name = session.launcher.applications()[index].name().to_owned();
     let initial = name.chars().next().unwrap_or('?');
@@ -259,14 +303,24 @@ fn Row(index: usize, active: bool, search: Signal<Search>) -> Element {
     let icon = session.icon(index).map(str::to_owned).filter(|_| !failed());
     rsx! {
         div { class: if active { "row selected" } else { "row" },
-            onclick: move |_| session.launch(index, search),
+            onmouseover: move |_| {
+                if search.peek().selected() != Some(index) {
+                    search.write().hover(index);
+                }
+            },
+            onclick: move |_| {
+                search.write().hover(index);
+                session.launch(index, search);
+            },
             if let Some(src) = icon {
                 img { class: "icon", src, "mode": "aspectFit", onerror: move |_| failed.set(true) }
             } else {
                 div { class: "icon initial", p { color: "#eceeed", font_size: "15px", "{initial}" } }
             }
             p { class: "name", "{name}" }
-            if active { div { class: "return", div { class: "arrow" } } }
+            if launch_failed {
+                p { class: "error", "启动失败" }
+            } else if active { div { class: "return", div { class: "arrow" } } }
         }
     }
 }
