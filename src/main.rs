@@ -11,6 +11,7 @@ use lynx_host::{
 use lynx_launcher_platform::Launcher;
 use lynx_renderer::{Error, Mountable, RendererApi, Status};
 use search::{Entry, ROWS, Search};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 struct Session {
@@ -84,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use WindowInput::*;
             if matches!(
                 event,
-                Preedit(_) | FocusLost | Enter | Escape | Up | Down | Scroll(_) | Ctrl(_)
+                Preedit(_) | FocusLost | Enter | Escape | Up | Down | Ctrl(_)
             ) {
                 let _ = sender.try_send(event);
             }
@@ -142,6 +143,10 @@ impl Session {
         }
     }
 
+    fn cached_icon(&self, index: usize) -> Option<&str> {
+        self.icons[index].get()?.as_deref()
+    }
+
     fn icon(&self, index: usize) -> Option<&str> {
         self.icons[index]
             .get_or_init(|| {
@@ -186,6 +191,39 @@ fn panel() -> Element {
     let mut search = use_signal(|| Search::new(&session.names));
     let bridge = use_lynx_bridge();
     let mut selection = use_signal(|| 0..0);
+    let mut scroller = use_signal(|| None::<Rc<MountedData>>);
+    let mut scroll_top = use_signal(|| 0.0f64);
+    let mut icons_rev = use_signal(|| 0u64);
+    let icon_loader = session.clone();
+    use_future(move || {
+        let session = icon_loader.clone();
+        async move {
+            let (tx, rx) = async_channel::bounded::<()>(4);
+            let order: Vec<usize> = Search::new(&session.names)
+                .matches
+                .into_iter()
+                .skip(ROWS)
+                .collect();
+            if order.is_empty() {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("icon-loader".into())
+                .spawn(move || {
+                    for chunk in order.chunks(16) {
+                        for &index in chunk {
+                            session.icon(index);
+                        }
+                        if tx.send_blocking(()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            while rx.recv().await.is_ok() {
+                icons_rev += 1;
+            }
+        }
+    });
     let attrs = vec![dioxus_core::Attribute::new(
         "onselectionchange",
         dioxus_core::AttributeValue::listener(
@@ -210,7 +248,15 @@ fn panel() -> Element {
             while let Ok(input) = session.input.recv().await {
                 match input {
                     WindowInput::Enter if search.peek().composing => continue,
-                    WindowInput::Escape => session.escape(search),
+                    WindowInput::Escape => {
+                        session.escape(search);
+                        scroll_top.set(0.0);
+                        if let Some(el) = scroller.peek().clone() {
+                            let _ = el
+                                .scroll(PixelsVector2D::new(0.0, 0.0), ScrollBehavior::Instant)
+                                .await;
+                        }
+                    }
                     WindowInput::FocusLost | WindowInput::Ctrl('g') => {
                         session.close();
                         break;
@@ -235,13 +281,30 @@ fn panel() -> Element {
                             editing::apply(&bridge, key, &state.query, range, &mut killed);
                         }
                     }
-                    event => search.write().update(event),
+                    event => {
+                        let navigated = search.write().update(event);
+                        if navigated {
+                            let current = *scroll_top.peek();
+                            if let Some(target) = search.peek().scroll_target(current) {
+                                scroll_top.set(target);
+                                if let Some(el) = scroller.peek().clone() {
+                                    let _ = el
+                                        .scroll(
+                                            PixelsVector2D::new(0.0, target),
+                                            ScrollBehavior::Instant,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     });
     let state = search.read();
     let empty = state.query.is_empty() && !state.composing;
+    let icons_version = icons_rev();
     let results = session.clone();
     rsx! {
         div { class: if entered() { "panel entered" } else { "panel" },
@@ -268,26 +331,68 @@ fn panel() -> Element {
                         placeholder: "搜索应用",
                         oninput: {
                             let results = results.clone();
-                            move |e: FormEvent| search.write().set_query(e.value(), &results.names)
+                            move |e: FormEvent| {
+                                search.write().set_query(e.value(), &results.names);
+                                scroll_top.set(0.0);
+                                if let Some(el) = scroller.peek().clone() {
+                                    spawn(async move {
+                                        let _ = el
+                                            .scroll(
+                                                PixelsVector2D::new(0.0, 0.0),
+                                                ScrollBehavior::Instant,
+                                            )
+                                            .await;
+                                    });
+                                }
+                            }
                         },
                         ..attrs.clone()
                     }
                 }
                 if !state.composing {
-                    p { class: "key", onclick: move |_| session.escape(search), "Esc" }
+                    p {
+                        class: "key",
+                        onclick: move |_| {
+                            session.escape(search);
+                            scroll_top.set(0.0);
+                            if let Some(el) = scroller.peek().clone() {
+                                spawn(async move {
+                                    let _ = el
+                                        .scroll(
+                                            PixelsVector2D::new(0.0, 0.0),
+                                            ScrollBehavior::Instant,
+                                        )
+                                        .await;
+                                });
+                            }
+                        },
+                        "Esc"
+                    }
                 } else {
                     p { class: "key disabled", "Esc" }
                 }
             }
-            div { class: "list",
-                if state.matches.is_empty() {
-                    div { class: "empty",
-                        p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+            div {
+                class: "list",
+                overflow_y: "scroll",
+                onmounted: move |e| scroller.set(Some(e.data())),
+                onscroll: move |e| scroll_top.set(e.data().scroll_top()),
+                div { class: "list-content",
+                    if state.matches.is_empty() {
+                        div { class: "empty",
+                            p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+                        }
                     }
-                }
-                for &index in state.matches.iter().skip(state.first).take(ROWS) {
-                    Row { key: "{index}", index, active: state.selected() == Some(index),
-                        launch_failed: state.failed && state.selected() == Some(index), search }
+                    for &index in state.matches.iter() {
+                        Row {
+                            key: "{index}",
+                            index,
+                            active: state.selected() == Some(index),
+                            launch_failed: state.failed && state.selected() == Some(index),
+                            icons_version,
+                            search,
+                        }
+                    }
                 }
             }
         }
@@ -295,12 +400,22 @@ fn panel() -> Element {
 }
 
 #[component]
-fn Row(index: usize, active: bool, launch_failed: bool, mut search: Signal<Search>) -> Element {
+fn Row(
+    index: usize,
+    active: bool,
+    launch_failed: bool,
+    icons_version: u64,
+    mut search: Signal<Search>,
+) -> Element {
+    let _ = icons_version;
     let session = use_context::<Arc<Session>>();
     let name = session.launcher.applications()[index].name().to_owned();
     let initial = name.chars().next().unwrap_or('?');
     let mut failed = use_signal(|| false);
-    let icon = session.icon(index).map(str::to_owned).filter(|_| !failed());
+    let icon = session
+        .cached_icon(index)
+        .map(str::to_owned)
+        .filter(|_| !failed());
     rsx! {
         div { class: if active { "row selected" } else { "row" },
             onmouseover: move |_| {

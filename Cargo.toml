@@ -7,9 +7,9 @@ license = "Apache-2.0"
 
 [dependencies]
 lynx-launcher-platform = { path = "platform" }
-lynx-dioxus = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "2d411f680aef5aba3d9f9471bc9ed96f2ea3f40b" }
-lynx-host = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "2d411f680aef5aba3d9f9471bc9ed96f2ea3f40b" }
-lynx-renderer = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "2d411f680aef5aba3d9f9471bc9ed96f2ea3f40b" }
+lynx-dioxus = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "33e8e903af4407576e9851d11ebbf3979ed45878" }
+lynx-host = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "33e8e903af4407576e9851d11ebbf3979ed45878" }
+lynx-renderer = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "33e8e903af4407576e9851d11ebbf3979ed45878" }
 async-channel = "2"
 base64 = "0.22"
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
@@ -19,7 +19,7 @@ tempfile = "3"
 resvg = { version = "0.47", default-features = false }
 
 [build-dependencies]
-lynx-css-build = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "2d411f680aef5aba3d9f9471bc9ed96f2ea3f40b" }
+lynx-css-build = { git = "https://github.com/sany-creator/lynx-rust.git", rev = "33e8e903af4407576e9851d11ebbf3979ed45878" }
 
 [workspace]
 members = ["platform"]
