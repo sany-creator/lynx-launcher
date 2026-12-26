@@ -1,7 +1,8 @@
 PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
-LIBDIR ?= $(PREFIX)/lib/lynx-launcher
+LIBDIR ?= $(PREFIX)/lib
+DATADIR ?= $(PREFIX)/share/lynx
 INSTALL_RUNTIME ?= 0
 
 BIN := target/release/lynx-launcher
@@ -23,9 +24,9 @@ check: test
 	git diff --check
 
 install: build
-	install -d "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(BINDIR)"
-	install -m 755 "$(BIN)" "$(DESTDIR)$(LIBDIR)/lynx-launcher.new"
-	mv -f "$(DESTDIR)$(LIBDIR)/lynx-launcher.new" "$(DESTDIR)$(LIBDIR)/lynx-launcher"
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DATADIR)"
+	install -m 755 "$(BIN)" "$(DESTDIR)$(BINDIR)/lynx-launcher.new"
+	mv -f "$(DESTDIR)$(BINDIR)/lynx-launcher.new" "$(DESTDIR)$(BINDIR)/lynx-launcher"
 	@dylib="$(LYNX_DYLIB_PATH)"; \
 	if [ -z "$$dylib" ]; then \
 		dylib="$$(ls -t target/release/build/lynx-host-*/out/lynx-sdk/*/linux/liblynx.so 2>/dev/null | head -n 1)"; \
@@ -41,24 +42,22 @@ install: build
 	if [ -z "$$icu" ]; then \
 		icu="$$(ls -t target/release/build/lynx-host-*/out/lynx-sdk/*/linux/icudtl.dat 2>/dev/null | head -n 1)"; \
 	fi; \
-	if [ "$(INSTALL_RUNTIME)" = "1" ] || [ ! -f "$(DESTDIR)$(LIBDIR)/icudtl.dat" ]; then \
+	if [ "$(INSTALL_RUNTIME)" = "1" ] || [ ! -f "$(DESTDIR)$(DATADIR)/icudtl.dat" ]; then \
 		if [ -n "$$icu" ] && [ -f "$$icu" ]; then \
-			install -m 644 "$$icu" "$(DESTDIR)$(LIBDIR)/icudtl.dat"; \
+			install -m 644 "$$icu" "$(DESTDIR)$(DATADIR)/icudtl.dat"; \
 		else \
 			echo "Warning: icudtl.dat not found; set LYNX_ICU_DATA_PATH if needed" >&2; \
 		fi; \
 	fi
-	ln -sfn ../lib/lynx-launcher/lynx-launcher "$(DESTDIR)$(BINDIR)/lynx-launcher"
 
 install-runtime:
 	$(MAKE) install INSTALL_RUNTIME=1
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/lynx-launcher"
-	rm -f "$(DESTDIR)$(LIBDIR)/lynx-launcher" \
+	rm -f "$(DESTDIR)$(BINDIR)/lynx-launcher" \
 		"$(DESTDIR)$(LIBDIR)/liblynx.so" \
-		"$(DESTDIR)$(LIBDIR)/icudtl.dat"
-	-rmdir "$(DESTDIR)$(LIBDIR)" 2>/dev/null || true
+		"$(DESTDIR)$(DATADIR)/icudtl.dat"
+	-rmdir "$(DESTDIR)$(DATADIR)" 2>/dev/null || true
 
 clean:
 	cargo clean
