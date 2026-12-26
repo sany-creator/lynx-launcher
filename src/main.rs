@@ -1,4 +1,4 @@
-mod editor;
+mod editing;
 mod history;
 mod search;
 
@@ -11,6 +11,7 @@ use lynx_host::{
 use lynx_launcher_platform::Launcher;
 use lynx_renderer::{Error, Mountable, RendererApi, Status};
 use search::{Entry, ROWS, Search};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 struct Session {
@@ -70,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })
             .with_title("Lynx Launcher")
-            .with_size(500.0, 448.0)
+            .with_size(500.0, 410.0)
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(transparent)
@@ -80,9 +81,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 anchor: OverlayAnchor::new(ScreenAnchor::Center, 0.0, 0.0),
             });
         }
-        config.ime_cursor_area = Some((50, 15, 2, 24));
         config.on_input = Some(Arc::new(move |event| {
-            let _ = sender.try_send(event);
+            use WindowInput::*;
+            if matches!(
+                event,
+                Preedit(_) | FocusLost | Enter | Escape | Up | Down | Ctrl(_)
+            ) {
+                let _ = sender.try_send(event);
+            }
         }));
         let page = move |api: &RendererApi, id| {
             let session = discovery
@@ -107,10 +113,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Session {
-    fn escape(&self, mut search: Signal<Search>) {
-        if search.write().escape(&self.names) {
+    fn escape(&self, mut search: Signal<Search>) -> bool {
+        let mut state = search.write();
+        let had_query = !state.query.is_empty();
+        if state.escape(&self.names) {
+            drop(state);
             self.close();
+            return false;
         }
+        had_query && state.query.is_empty()
     }
 
     fn close(&self) {
@@ -135,6 +146,10 @@ impl Session {
                 search.write().failed = true;
             }
         }
+    }
+
+    fn cached_icon(&self, index: usize) -> Option<&str> {
+        self.icons[index].get()?.as_deref()
     }
 
     fn icon(&self, index: usize) -> Option<&str> {
@@ -176,16 +191,76 @@ impl Session {
 }
 
 fn panel() -> Element {
+    let mut entered = use_signal(|| false);
     let session = use_context::<Arc<Session>>();
     let mut search = use_signal(|| Search::new(&session.names));
+    let bridge = use_lynx_bridge();
+    let mut selection = use_signal(|| 0..0);
+    let mut scroller = use_signal(|| None::<Rc<MountedData>>);
+    let mut scroll_top = use_signal(|| 0.0f64);
+    let mut icons_rev = use_signal(|| 0u64);
+    let icon_loader = session.clone();
+    use_future(move || {
+        let session = icon_loader.clone();
+        async move {
+            let (tx, rx) = async_channel::bounded::<()>(4);
+            let order: Vec<usize> = Search::new(&session.names)
+                .matches
+                .into_iter()
+                .skip(ROWS)
+                .collect();
+            if order.is_empty() {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("icon-loader".into())
+                .spawn(move || {
+                    'outer: for chunk in order.chunks(16) {
+                        for &index in chunk {
+                            if tx.is_closed() {
+                                break 'outer;
+                            }
+                            session.icon(index);
+                        }
+                        if tx.send_blocking(()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            while rx.recv().await.is_ok() {
+                icons_rev += 1;
+            }
+        }
+    });
+    let attrs = vec![dioxus_core::Attribute::new(
+        "onselectionchange",
+        dioxus_core::AttributeValue::listener(
+            move |e: Event<dioxus_elements::PlatformEventData>| {
+                if let Some(payload) = e.downcast::<LynxEventData>().and_then(LynxEventData::json)
+                    && let Some(start) = payload["detail"]["start"].as_u64()
+                    && let Some(end) = payload["detail"]["end"].as_u64()
+                {
+                    selection.set(start as usize..end as usize);
+                }
+            },
+        ),
+        None,
+        false,
+    )];
     let listener = session.clone();
     use_future(move || {
         let session = listener.clone();
+        let bridge = bridge.clone();
         async move {
+            let mut killed = String::new();
             while let Ok(input) = session.input.recv().await {
                 match input {
-                    WindowInput::Enter if search.peek().editor.composing() => continue,
-                    WindowInput::Escape => session.escape(search),
+                    WindowInput::Enter if search.peek().composing => continue,
+                    WindowInput::Escape => {
+                        if session.escape(search) {
+                            reset_scroll(scroller, scroll_top);
+                        }
+                    }
                     WindowInput::FocusLost | WindowInput::Ctrl('g') => {
                         session.close();
                         break;
@@ -199,74 +274,164 @@ fn panel() -> Element {
                             break;
                         }
                     }
-                    event => search.write().update(event, &session.names),
+                    WindowInput::Ctrl(key) if !matches!(key, 'n' | 'p') => {
+                        let state = search.peek();
+                        if !state.composing {
+                            let range = if state.query.is_empty() {
+                                0..0
+                            } else {
+                                selection.peek().clone()
+                            };
+                            editing::apply(&bridge, key, &state.query, range, &mut killed);
+                        }
+                    }
+                    event => {
+                        let navigated = search.write().update(event);
+                        if navigated {
+                            let current = *scroll_top.peek();
+                            if let Some(target) = search.peek().scroll_target(current) {
+                                scroll_top.set(target);
+                                if let Some(el) = scroller.peek().clone() {
+                                    let _ = el
+                                        .scroll(
+                                            PixelsVector2D::new(0.0, target),
+                                            ScrollBehavior::Instant,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     });
     let state = search.read();
-    let count = state.matches.len();
-    let current = state.cursor + 1;
-    let (left, preedit, right) = state.editor.visible_input(18);
-    let empty = state.editor.text().is_empty() && !state.editor.composing();
+    let empty = state.query.is_empty() && !state.composing;
+    let icons_version = icons_rev();
+    let results = session.clone();
     rsx! {
-        div { class: "panel",
+        div { class: if entered() { "panel entered" } else { "panel" },
+            "ignore-focus": true,
+            onmounted: move |event| async move {
+                // Let Lynx apply the initial transform before switching classes.
+                let _ = event.get_client_rect().await;
+                entered.set(true);
+            },
             div { class: "search",
                 div { class: if empty { "lens" } else { "lens typing" },
                     div { class: if empty { "stem" } else { "stem typing-stem" } }
                 }
-                if !left.is_empty() { p { class: "query", "{left}" } }
-                if !preedit.is_empty() { p { class: "query", color: "#86ead4", "{preedit}" } }
-                div { class: "caret" }
-                if !right.is_empty() { p { class: "query", "{right}" } }
-                if empty { p { class: "hint", "搜索应用" } }
-                div { class: "space" }
-                if !state.editor.composing() {
-                    p { class: "key", onclick: move |_| session.escape(search), "Esc" }
+                // Clay owns the selection. Remount only when clearing the query.
+                for generation in [state.generation] {
+                    input {
+                        key: "{generation}",
+                        id: "query",
+                        "ignore-focus": false,
+                        class: "query",
+                        "focus": true,
+                        "caret-color": "#86ead4",
+                        "placeholder-color": "#adb5b2",
+                        placeholder: "搜索应用",
+                        oninput: {
+                            let results = results.clone();
+                            move |e: FormEvent| {
+                                search.write().set_query(e.value(), &results.names);
+                                reset_scroll(scroller, scroll_top);
+                            }
+                        },
+                        ..attrs.clone()
+                    }
+                }
+                if !state.composing {
+                    p {
+                        class: "key",
+                        onclick: move |_| {
+                            if session.escape(search) {
+                                reset_scroll(scroller, scroll_top);
+                            }
+                        },
+                        "Esc"
+                    }
                 } else {
                     p { class: "key disabled", "Esc" }
                 }
             }
-            div { class: "list",
-                if count == 0 {
-                    div { class: "empty",
-                        p { class: "note", if state.editor.text().trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+            div {
+                class: "list",
+                overflow_y: "scroll",
+                onmounted: move |e| scroller.set(Some(e.data())),
+                onscroll: move |e| scroll_top.set(e.data().scroll_top()),
+                div { class: "list-content",
+                    if state.matches.is_empty() {
+                        div { class: "empty",
+                            p { class: "note", if state.query.trim().is_empty() { "没有可用的应用" } else { "没有匹配的应用，试试更短的关键词" } }
+                        }
+                    }
+                    for &index in state.matches.iter() {
+                        Row {
+                            key: "{index}",
+                            index,
+                            active: state.selected() == Some(index),
+                            launch_failed: state.failed && state.selected() == Some(index),
+                            icons_version,
+                            search,
+                        }
                     }
                 }
-                for &index in state.matches.iter().skip(state.first).take(ROWS) {
-                    Row { key: "{index}", index, active: state.selected() == Some(index), search }
-                }
-            }
-            div { class: "footer",
-                if state.failed {
-                    p { class: "error", "启动失败，请检查应用是否已安装" }
-                } else if count > 0 {
-                    p { class: "note", "{current} / {count}" }
-                }
-                div { class: "space" }
-                if count > 0 { p { class: "note", "↑ ↓  选择      回车  打开" } }
             }
         }
     }
 }
 
+fn reset_scroll(scroller: Signal<Option<Rc<MountedData>>>, mut scroll_top: Signal<f64>) {
+    scroll_top.set(0.0);
+    if let Some(el) = scroller.peek().clone() {
+        spawn(async move {
+            let _ = el
+                .scroll(PixelsVector2D::new(0.0, 0.0), ScrollBehavior::Instant)
+                .await;
+        });
+    }
+}
+
 #[component]
-fn Row(index: usize, active: bool, search: Signal<Search>) -> Element {
+fn Row(
+    index: usize,
+    active: bool,
+    launch_failed: bool,
+    icons_version: u64,
+    mut search: Signal<Search>,
+) -> Element {
+    let _ = icons_version;
     let session = use_context::<Arc<Session>>();
     let name = session.launcher.applications()[index].name().to_owned();
     let initial = name.chars().next().unwrap_or('?');
     let mut failed = use_signal(|| false);
-    let icon = session.icon(index).map(str::to_owned).filter(|_| !failed());
+    let icon = session
+        .cached_icon(index)
+        .map(str::to_owned)
+        .filter(|_| !failed());
     rsx! {
         div { class: if active { "row selected" } else { "row" },
-            onclick: move |_| session.launch(index, search),
+            onmouseover: move |_| {
+                if search.peek().selected() != Some(index) {
+                    search.write().hover(index);
+                }
+            },
+            onclick: move |_| {
+                search.write().hover(index);
+                session.launch(index, search);
+            },
             if let Some(src) = icon {
                 img { class: "icon", src, "mode": "aspectFit", onerror: move |_| failed.set(true) }
             } else {
                 div { class: "icon initial", p { color: "#eceeed", font_size: "15px", "{initial}" } }
             }
             p { class: "name", "{name}" }
-            if active { div { class: "return", div { class: "arrow" } } }
+            if launch_failed {
+                p { class: "error", "启动失败" }
+            } else if active { div { class: "return", div { class: "arrow" } } }
         }
     }
 }
