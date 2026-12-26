@@ -113,10 +113,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Session {
-    fn escape(&self, mut search: Signal<Search>) {
-        if search.write().escape(&self.names) {
+    fn escape(&self, mut search: Signal<Search>) -> bool {
+        let mut state = search.write();
+        let had_query = !state.query.is_empty();
+        if state.escape(&self.names) {
+            drop(state);
             self.close();
+            return false;
         }
+        had_query && state.query.is_empty()
     }
 
     fn close(&self) {
@@ -210,8 +215,11 @@ fn panel() -> Element {
             let _ = std::thread::Builder::new()
                 .name("icon-loader".into())
                 .spawn(move || {
-                    for chunk in order.chunks(16) {
+                    'outer: for chunk in order.chunks(16) {
                         for &index in chunk {
+                            if tx.is_closed() {
+                                break 'outer;
+                            }
                             session.icon(index);
                         }
                         if tx.send_blocking(()).is_err() {
@@ -249,12 +257,8 @@ fn panel() -> Element {
                 match input {
                     WindowInput::Enter if search.peek().composing => continue,
                     WindowInput::Escape => {
-                        session.escape(search);
-                        scroll_top.set(0.0);
-                        if let Some(el) = scroller.peek().clone() {
-                            let _ = el
-                                .scroll(PixelsVector2D::new(0.0, 0.0), ScrollBehavior::Instant)
-                                .await;
+                        if session.escape(search) {
+                            reset_scroll(scroller, scroll_top);
                         }
                     }
                     WindowInput::FocusLost | WindowInput::Ctrl('g') => {
@@ -333,17 +337,7 @@ fn panel() -> Element {
                             let results = results.clone();
                             move |e: FormEvent| {
                                 search.write().set_query(e.value(), &results.names);
-                                scroll_top.set(0.0);
-                                if let Some(el) = scroller.peek().clone() {
-                                    spawn(async move {
-                                        let _ = el
-                                            .scroll(
-                                                PixelsVector2D::new(0.0, 0.0),
-                                                ScrollBehavior::Instant,
-                                            )
-                                            .await;
-                                    });
-                                }
+                                reset_scroll(scroller, scroll_top);
                             }
                         },
                         ..attrs.clone()
@@ -353,17 +347,8 @@ fn panel() -> Element {
                     p {
                         class: "key",
                         onclick: move |_| {
-                            session.escape(search);
-                            scroll_top.set(0.0);
-                            if let Some(el) = scroller.peek().clone() {
-                                spawn(async move {
-                                    let _ = el
-                                        .scroll(
-                                            PixelsVector2D::new(0.0, 0.0),
-                                            ScrollBehavior::Instant,
-                                        )
-                                        .await;
-                                });
+                            if session.escape(search) {
+                                reset_scroll(scroller, scroll_top);
                             }
                         },
                         "Esc"
@@ -396,6 +381,17 @@ fn panel() -> Element {
                 }
             }
         }
+    }
+}
+
+fn reset_scroll(scroller: Signal<Option<Rc<MountedData>>>, mut scroll_top: Signal<f64>) {
+    scroll_top.set(0.0);
+    if let Some(el) = scroller.peek().clone() {
+        spawn(async move {
+            let _ = el
+                .scroll(PixelsVector2D::new(0.0, 0.0), ScrollBehavior::Instant)
+                .await;
+        });
     }
 }
 
