@@ -3,6 +3,7 @@ use pinyin::ToPinyin;
 use std::cmp::Reverse;
 
 pub const ROWS: usize = 9;
+pub const ROW_HEIGHT: f64 = 38.0;
 
 pub struct Entry {
     name: String,
@@ -65,9 +66,7 @@ pub struct Search {
     pub composing: bool,
     pub matches: Vec<usize>,
     cursor: usize,
-    pub first: usize,
     pub failed: bool,
-    scroll: f64,
 }
 
 impl Search {
@@ -82,14 +81,28 @@ impl Search {
     }
 
     pub fn hover(&mut self, index: usize) {
-        if let Some(row) = self.matches[self.first..]
-            .iter()
-            .take(ROWS)
-            .position(|&i| i == index)
-        {
-            self.cursor = self.first + row;
-            self.scroll = 0.0;
+        if let Some(pos) = self.matches.iter().position(|&i| i == index) {
+            self.cursor = pos;
             self.failed = false;
+        }
+    }
+
+    /// Returns the target `scrollTop` needed to keep the selected row fully visible,
+    /// or `None` if it is already within the visible viewport.
+    pub fn scroll_target(&self, scroll_top: f64) -> Option<f64> {
+        if self.matches.is_empty() {
+            return (scroll_top > 0.0).then_some(0.0);
+        }
+        let viewport = ROWS as f64 * ROW_HEIGHT;
+        let max_scroll = (self.matches.len().saturating_sub(ROWS) as f64) * ROW_HEIGHT;
+        let row_top = self.cursor as f64 * ROW_HEIGHT;
+        let row_bottom = row_top + ROW_HEIGHT;
+        if row_top < scroll_top {
+            Some(row_top.clamp(0.0, max_scroll))
+        } else if row_bottom > scroll_top + viewport {
+            Some((row_bottom - viewport).clamp(0.0, max_scroll))
+        } else {
+            None
         }
     }
 
@@ -104,9 +117,7 @@ impl Search {
             .collect();
         ranked.sort_unstable();
         self.matches = ranked.into_iter().map(|(_, _, _, i)| i).collect();
-        self.first = 0;
         self.cursor = 0;
-        self.scroll = 0.0;
     }
 
     pub fn escape(&mut self, names: &[Entry]) -> bool {
@@ -129,44 +140,27 @@ impl Search {
         }
     }
 
-    pub fn update(&mut self, event: WindowInput) {
+    /// Updates search state from a host input event.
+    /// Returns `true` when keyboard navigation changed or targeted the selection cursor.
+    pub fn update(&mut self, event: WindowInput) -> bool {
         if let WindowInput::Preedit(text) = event {
             self.composing = !text.is_empty();
-            return;
+            return false;
         }
         if self.composing {
-            return;
+            return false;
         }
         let delta = match event {
             WindowInput::Down | WindowInput::Ctrl('n') => 1,
             WindowInput::Up | WindowInput::Ctrl('p') => -1,
-            WindowInput::Scroll(y) => {
-                self.scroll += y;
-                let steps = (self.scroll / 10.0).trunc() as isize;
-                self.scroll %= 10.0;
-                // Scroll the list under the pointer, keeping the same row active.
-                let row = self.cursor - self.first;
-                let first = self
-                    .first
-                    .saturating_add_signed(steps)
-                    .min(self.matches.len().saturating_sub(ROWS));
-                if first != self.first {
-                    self.first = first;
-                    self.cursor = first + row;
-                    self.failed = false;
-                }
-                return;
-            }
-            _ => return,
+            _ => return false,
         };
         self.failed = false;
         self.cursor = self
             .cursor
             .saturating_add_signed(delta)
             .min(self.matches.len().saturating_sub(1));
-        self.first = self
-            .first
-            .clamp(self.cursor.saturating_sub(ROWS - 1), self.cursor);
+        true
     }
 }
 
@@ -222,42 +216,44 @@ mod tests {
     }
 
     #[test]
-    fn wheel_scrolls_in_both_directions_under_middle_row() {
+    fn scroll_target_keeps_selected_row_in_viewport() {
         let names: Vec<_> = (0..12).map(|i| Entry::new(&format!("{i:02}"), 0)).collect();
         let mut search = Search::new(&names);
-        search.hover(4);
-        search.update(Scroll(10.0));
-        assert_eq!((search.first, search.selected()), (1, Some(5)));
-        search.hover(5);
-        search.update(Scroll(-10.0));
-        assert_eq!((search.first, search.selected()), (0, Some(4)));
-        search.update(Scroll(-100.0));
-        assert_eq!((search.first, search.selected()), (0, Some(4)));
-        search.update(Scroll(100.0));
-        assert_eq!((search.first, search.selected()), (3, Some(7)));
-        search.update(Up);
-        assert_eq!((search.first, search.selected()), (3, Some(6)));
+        assert_eq!(search.scroll_target(0.0), None);
+        for _ in 0..8 {
+            assert!(search.update(Down));
+        }
+        // Row 8 is the 9th visible row at scroll_top 0.0 -> still visible.
+        assert_eq!(search.selected(), Some(8));
+        assert_eq!(search.scroll_target(0.0), None);
+        // Moving to row 9 requires scrolling down by one row.
+        assert!(search.update(Down));
+        assert_eq!(search.selected(), Some(9));
+        assert_eq!(search.scroll_target(0.0), Some(ROW_HEIGHT));
+        // Already scrolled past row 9 when user scrolled down to row 2..10.
+        assert_eq!(search.scroll_target(ROW_HEIGHT), None);
+        // Hovering row 0 while scrolled down and pressing Up keeps target at 0.0.
+        search.hover(0);
+        assert_eq!(search.scroll_target(ROW_HEIGHT * 2.0), Some(0.0));
     }
 
     #[test]
-    fn hover_selects_a_visible_result_without_scrolling() {
+    fn hover_selects_any_matching_result() {
         let names: Vec<_> = (0..12)
             .rev()
             .map(|i| Entry::new(&format!("{i:02}"), 0))
             .collect();
         let mut search = Search::new(&names);
-        search.update(Scroll(20.0));
-        assert_eq!(search.first, 2);
         search.hover(7);
-        assert_eq!((search.selected(), search.first), (Some(7), 2));
+        assert_eq!(search.selected(), Some(7));
         search.update(Down);
         assert_eq!(search.selected(), Some(6));
-        search.hover(11);
+        search.hover(999);
         assert_eq!(search.selected(), Some(6));
     }
 
     #[test]
-    fn selection_stays_visible_and_resets_on_query_change() {
+    fn selection_clamps_and_resets_on_query_change() {
         let names: Vec<_> = (0..10).map(|i| Entry::new(&i.to_string(), 0)).collect();
         let mut search = Search::new(&names);
         search.update(Up);
@@ -265,12 +261,11 @@ mod tests {
         for _ in 0..10 {
             search.update(Down);
         }
-        assert_eq!((search.cursor, search.first), (9, 1));
-        search.update(Scroll(-4.0));
-        search.update(Scroll(-6.0));
-        assert_eq!(search.cursor, 8);
+        assert_eq!(search.cursor, 9);
+        assert_eq!(search.scroll_target(0.0), Some(ROW_HEIGHT));
         search.set_query("5".into(), &names);
-        assert_eq!((search.selected(), search.first), (Some(5), 0));
+        assert_eq!(search.selected(), Some(5));
+        assert_eq!(search.scroll_target(ROW_HEIGHT), Some(0.0));
     }
 
     #[test]
